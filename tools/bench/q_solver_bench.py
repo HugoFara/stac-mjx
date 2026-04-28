@@ -176,7 +176,144 @@ def bench_projected_gradient(p: Problem) -> Result:
     )
 
 
-SOLVERS = [bench_projected_gradient]
+def bench_lbfgsb(p: Problem) -> Result:
+    """jaxopt.LBFGSB — quasi-Newton with box bounds. Same q_loss scalar API."""
+    from jaxopt import LBFGSB
+
+    solver = LBFGSB(fun=stac_core.q_loss, maxiter=400, tol=1e-5)
+
+    def call():
+        return solver.run(
+            p.q0,
+            bounds=(p.lb, p.ub),
+            mjx_model=p.mjx_model,
+            mjx_data=p.mjx_data,
+            kp_data=p.kp_frame,
+            qs_to_opt=p.qs_to_opt,
+            kps_to_opt=p.kps_to_opt,
+            initial_q=p.q0,
+            site_idxs=p.site_idxs,
+        )
+
+    t0 = time.time()
+    res = call()
+    jax.block_until_ready(res.params)
+    compile_s = time.time() - t0
+
+    t0 = time.time()
+    res = call()
+    jax.block_until_ready(res.params)
+    hot_s = time.time() - t0
+
+    iters = int(res.state.iter_num)
+    final_loss = _eval_loss(res.params, p)
+    return Result(
+        name="LBFGSB (jaxopt)",
+        compile_s=compile_s,
+        hot_s=hot_s,
+        iters=iters,
+        final_loss=final_loss,
+        converged=iters < 400,
+    )
+
+
+def bench_jaxopt_lm(p: Problem) -> Result:
+    """jaxopt.LevenbergMarquardt — Gauss-Newton with damping; uses q_residual.
+
+    Note: this LM is unconstrained — bounds are not enforced. The current
+    pipeline's ProjectedGradient enforces them; we accept this for the bench
+    and check whether the solution drifts outside [lb, ub]. If it does, the
+    fairer comparison is jaxls (which handles bounds via aug. Lagrangian).
+    """
+    from jaxopt import LevenbergMarquardt
+
+    solver = LevenbergMarquardt(
+        residual_fun=stac_core.q_residual, maxiter=50, tol=1e-5
+    )
+
+    def call():
+        return solver.run(
+            p.q0,
+            mjx_model=p.mjx_model,
+            mjx_data=p.mjx_data,
+            kp_data=p.kp_frame,
+            qs_to_opt=p.qs_to_opt,
+            kps_to_opt=p.kps_to_opt,
+            initial_q=p.q0,
+            site_idxs=p.site_idxs,
+        )
+
+    t0 = time.time()
+    res = call()
+    jax.block_until_ready(res.params)
+    compile_s = time.time() - t0
+
+    t0 = time.time()
+    res = call()
+    jax.block_until_ready(res.params)
+    hot_s = time.time() - t0
+
+    iters = int(res.state.iter_num)
+    final_loss = _eval_loss(res.params, p)
+    return Result(
+        name="LevenbergMarquardt (jaxopt, unconstrained)",
+        compile_s=compile_s,
+        hot_s=hot_s,
+        iters=iters,
+        final_loss=final_loss,
+        converged=iters < 50,
+    )
+
+
+def bench_jaxls(p: Problem) -> Result:
+    """Vendored jaxls batch LM solver from PR #127.
+
+    Run in single-frame mode via run_frame to match the per-frame regime of
+    the other candidates. Smoothness is irrelevant for T=1; the trajectory
+    benefit is benched separately when we add a multi-frame variant.
+    """
+    from stac_mjx.stac_core_jaxls import JaxlsBatchSolver
+
+    solver = JaxlsBatchSolver(n_iter=50, smooth_weight=0.0)
+    q_reg_weights = jp.zeros(p.mjx_model.nq)
+
+    def call():
+        return solver.run_frame(
+            q0=p.q0,
+            mjx_model=p.mjx_model,
+            mjx_data=p.mjx_data,
+            kp_data=p.kp_frame,
+            qs_to_opt=p.qs_to_opt,
+            kps_to_opt=p.kps_to_opt,
+            lb=p.lb,
+            ub=p.ub,
+            site_idxs=p.site_idxs,
+            q_reg_weights=q_reg_weights,
+        )
+
+    t0 = time.time()
+    q_opt = call()
+    jax.block_until_ready(q_opt)
+    compile_s = time.time() - t0
+
+    t0 = time.time()
+    q_opt = call()
+    jax.block_until_ready(q_opt)
+    hot_s = time.time() - t0
+
+    final_loss = _eval_loss(q_opt, p)
+    # jaxls doesn't expose iter count via run_frame; report n_iter cap.
+    return Result(
+        name="jaxls batch LM (PR #127, T=1)",
+        compile_s=compile_s,
+        hot_s=hot_s,
+        iters=50,
+        final_loss=final_loss,
+        converged=True,  # jaxls converges or trust-region-clamps; no DNF concept
+    )
+
+
+SOLVERS = [bench_projected_gradient, bench_lbfgsb, bench_jaxopt_lm, bench_jaxls]
 
 
 def main() -> None:

@@ -14,6 +14,31 @@ import optax
 from stac_mjx import utils
 
 
+def q_residual(
+    q: jp.ndarray,
+    mjx_model,
+    mjx_data,
+    kp_data: jp.ndarray,
+    qs_to_opt: jp.ndarray,
+    kps_to_opt: jp.ndarray,
+    initial_q: jp.ndarray,
+    site_idxs: jp.ndarray,
+) -> jp.ndarray:
+    """Per-marker residual vector for q_phase optimization.
+
+    Returns the same residual that ``q_loss`` then squares-and-sums, but as
+    a vector — needed by Gauss-Newton-style solvers (LM, scipy.least_squares)
+    that exploit the least-squares structure via the residual Jacobian.
+
+    Same signature as q_loss except it returns shape ``(n_kp * 3,)``.
+    """
+    mjx_data = mjx_data.replace(qpos=utils.make_qs(initial_q, qs_to_opt, q))
+    mjx_data = utils.kinematics(mjx_model, mjx_data)
+    mjx_data = utils.com_pos(mjx_model, mjx_data)
+    markers = utils.get_site_xpos(mjx_data, site_idxs).flatten()
+    return (kp_data - markers) * kps_to_opt
+
+
 def q_loss(
     q: jp.ndarray,
     mjx_model,
@@ -38,25 +63,9 @@ def q_loss(
     Returns:
         float: sum of squares scalar loss
     """
-    # Replace qpos with new qpos with q and initial_q, based on qs_to_opt
-    mjx_data = mjx_data.replace(qpos=utils.make_qs(initial_q, qs_to_opt, q))
-
-    # Clip to bounds ourselves because of potential jaxopt bug
-    # mjx_data = mjx_data.replace(qpos=jp.clip(op_utils.make_qs(initial_q, qs_to_opt, q), utils.params['lb'], utils.params['ub']))
-
-    # Forward kinematics
-    mjx_data = utils.kinematics(mjx_model, mjx_data)
-    mjx_data = utils.com_pos(mjx_model, mjx_data)
-
-    # Get marker site xpos
-    markers = utils.get_site_xpos(mjx_data, site_idxs).flatten()
-    residual = kp_data - markers
-
-    # Set irrelevant body sites to 0
-    residual = residual * kps_to_opt
-    residual = squared_error(residual)
-
-    return residual
+    return squared_error(
+        q_residual(q, mjx_model, mjx_data, kp_data, qs_to_opt, kps_to_opt, initial_q, site_idxs)
+    )
 
 
 @jit
